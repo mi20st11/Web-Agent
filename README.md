@@ -95,7 +95,17 @@ npm test          # 协议、路径策略、真实 CDP 端到端
 npm run test:unit # 只跑不启浏览器的部分
 ```
 
-现在是 20 个用例：协议 13、路径策略 5、端到端 2。端到端会开一个无头浏览器，对着 `test/mock-deepseek.html` 跑完“解析工具 → 写文件 → 回传结果”和“危险命令被拒绝”两条链路。
+现在是 41 个用例。端到端两条链路会开一个无头浏览器，对着 `test/mock-deepseek.html` 跑完“解析工具 → 写文件 → 回传结果”和“危险命令被拒绝”。
+
+## 打包
+
+```bash
+npm run build:exe   # 源码 → build\Web Agent.exe（约 299 KB，需要系统已装 Node.js 22+）
+```
+
+exe 里嵌的就是 `web-agent.mjs` + `src/` + `ui/`，所以**改完源码要重打一次**，否则 exe 和源码就对不上了。exe 不发到仓库，只放在 Releases。
+
+`一键打包.bat` 是另一件事：用 repomix 把整个项目打成一个 Markdown（`打包输出\Web-Agent.md`），方便丢给网页版模型当上下文。第一次运行会下载 repomix。
 
 ## 目录
 
@@ -119,6 +129,7 @@ src/prompt.mjs       系统提示词
 ui/index.html        单文件界面，无构建
 test/                单元测试和端到端
 build/               打包轻量 exe 的脚本（用系统 Node，不带运行时）
+一键打包.bat          把整个项目打成一份 Markdown（repomix），输出到 打包输出\Web-Agent.md
 ```
 
 ## 已知限制
