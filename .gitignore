@@ -3,9 +3,17 @@ node_modules/
 .tmp-*/
 *.log
 .taste-skill/
+.scratch/
+
+# 打包产物：exe 和它生成时的中间文件都不上传，源码才是唯一真相
 build/*.exe
 build/*.blob
 build/bundle.cjs
 build/sea-config.json
+build/payload.zip
+build/.stage/
 src/ui-asset.mjs
 build/icon/
+
+# repomix 的一次性打包输出
+打包输出/
