@@ -9,11 +9,12 @@ const root = path.resolve(import.meta.dirname, '..');
 const outDir = path.join(root, '打包输出');
 const outFile = path.join(outDir, 'Web-Agent.md');
 
-// 排除：打包脚本自己、打包输出、登录态/运行时目录、许可证全文、二进制 exe。
-// 必须带 --no-default-patterns，否则 repomix 会跳过 build/（里面正是打包脚本）；
+// 排除：打包器自己（本文件）、一键打包.bat、打包输出、登录态/运行时目录、许可证全文、二进制 exe。
+// 必须带 --no-default-patterns，否则 repomix 会跳过 build/（里面是 exe 打包脚本）；
 // 代价是 node_modules、.git 要自己列。
 const ignore = [
-  '.git/**', 'node_modules/**', '打包输出/**', '*.bat',
+  '.git/**', 'node_modules/**', '打包输出/**',
+  '一键打包.bat', 'build/pack-md.mjs',
   'LICENSE', 'LICENSE-APACHE-2.0.txt',
   'build/*.exe', 'build/*.blob', 'build/bundle.cjs', 'build/sea-config.json',
   'build/.stage/**', 'build/payload.zip', 'build/icon/**',
