@@ -11,7 +11,8 @@
     "start": "node web-agent.mjs",
     "test": "node --test \"test/*.test.mjs\"",
     "test:unit": "node --test \"test/protocol.test.mjs\" \"test/policy.test.mjs\" \"test/exec.test.mjs\" \"test/git.test.mjs\" \"test/agent-git.test.mjs\" \"test/prompt.test.mjs\" \"test/site-continue.test.mjs\"",
-    "build:exe": "node build/build-exe.mjs"
+    "build:exe": "node build/build-exe.mjs",
+    "pack:md": "node build/pack-md.mjs"
   },
   "engines": {
     "node": ">=22"

@@ -6,7 +6,7 @@
 - 测试：`npm run test:unit` 跑协议、路径策略、Git 快照；`npm test` 还要真浏览器，别在没浏览器时跑。
 - 改动前先读 `docs/交接文档.md`：关键决策和已知脆弱点都在里面。
 - 改完源码必须重新 `npm run build:exe`，产物是 `build\Web Agent.exe`；源码和它必须同步（exe 里嵌的就是 `src/` + `ui/` + `web-agent.mjs`）。
-- 一键打包：双击 `一键打包.bat`，repomix 输出到 `E:\Web-Agent\打包输出\Web-Agent.md`（脚本自身、exe、登录态、许可证全文都已排除）。
+- 一键打包：双击 `一键打包.bat` → `build/pack-md.mjs`，repomix 输出到 `打包输出\Web-Agent.md`（脚本自身、exe、登录态、许可证全文都已排除）。`.bat` 保持纯 ASCII，路径逻辑一律写在 `.mjs` 里。
 
 ## Agent skills
 
