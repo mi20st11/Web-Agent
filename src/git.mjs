@@ -19,6 +19,13 @@ build/
 .next/
 target/
 coverage/
+.venv/
+venv/
+__pycache__/
+.pytest_cache/
+.mypy_cache/
+.turbo/
+.parcel-cache/
 *.log
 `;
 
@@ -88,8 +95,10 @@ export function createGit({ workspace, stateDir }) {
       await git(['config', 'user.email', 'web-agent@localhost']);
       await git(['config', 'commit.gpgsign', 'false']);
       await git(['config', 'core.autocrlf', 'false']);
-      await fsp.writeFile(path.join(gitDir, 'info', 'exclude'), EXCLUDE);
     }
+    // 排除规则每次启动都同步写一遍：旧版本建过的仓库也能拿到新加的排除项
+    await fsp.mkdir(path.join(gitDir, 'info'), { recursive: true });
+    await fsp.writeFile(path.join(gitDir, 'info', 'exclude'), EXCLUDE);
     info.ready = true;
     return { ok: true, version: p.version };
   }
@@ -107,6 +116,7 @@ export function createGit({ workspace, stateDir }) {
   }
 
   /** 把当前工程目录整棵存一次底，返回提交号。 */
+  let lastGcAt = 0;
   async function checkpoint(label = 'snapshot') {
     const r = await ready();
     if (!r.ok) return r;
@@ -118,6 +128,12 @@ export function createGit({ workspace, stateDir }) {
     if (!commit.ok) return { ok: false, error: firstLine(commit.err) };
     const head = await git(['rev-parse', 'HEAD']);
     if (!head.ok) return { ok: false, error: firstLine(head.err) };
+    // 大仓库按需整理松散对象（没到阈值时 git 自己会立刻返回）；
+    // 每次存底都扫一遍太费时间，最多每 30 分钟跑一次（等它结束，避免和后续清理抢文件句柄）。
+    if (Date.now() - lastGcAt > 30 * 60_000) {
+      lastGcAt = Date.now();
+      await git(['gc', '--auto', '--quiet']).catch(() => {});
+    }
     return { ok: true, sha: head.out.trim() };
   }
 
@@ -127,12 +143,15 @@ export function createGit({ workspace, stateDir }) {
     if (!/^[0-9a-f]{7,64}$/i.test(target)) return { ok: false, error: '快照编号不对' };
     const r = await ready();
     if (!r.ok) return r;
+    // 恢复之前先把当前状态存一份，恢复错了还能回来
+    const backup = await checkpoint('before restore');
+    if (!backup.ok) return { ok: false, error: `恢复前的存底失败：${backup.error}` };
     const reset = await git(['reset', '--hard', '--quiet', target]);
     if (!reset.ok) return { ok: false, error: firstLine(reset.err) };
     // -d 只清快照之后新冒出来的文件；不带 -x，被排除的目录（node_modules 等）不动
     const clean = await git(['clean', '-fd', '--quiet']);
     if (!clean.ok) return { ok: false, error: firstLine(clean.err) };
-    return { ok: true, sha: target };
+    return { ok: true, sha: target, backup: backup.sha };
   }
 
   return {

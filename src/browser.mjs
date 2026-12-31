@@ -149,7 +149,7 @@ export async function launchBrowser({
     '--disable-background-timer-throttling',
     '--disable-renderer-backgrounding',
     '--disable-backgrounding-occluded-windows',
-    ...(headless ? ['--headless=new', '--disable-gpu'] : []),
+    ...(headless ? ['--headless=new', '--disable-gpu'] : ['--window-size=1120,700']),
     ...extraArgs,
     url,
   ];
@@ -168,20 +168,6 @@ export async function launchBrowser({
     }
   }
   throw new Error('浏览器 30 秒内没有打开调试端口。可能是 profile 被占用，或浏览器版本太旧。');
-}
-
-/** 用同一个 profile 再开一个无地址栏应用窗口，作为本软件的界面。 */
-export function openAppWindow({ exe, profileDir, url }) {
-  const child = spawn(exe, [
-    `--user-data-dir=${path.resolve(profileDir)}`,
-    '--no-first-run',
-    '--no-default-browser-check',
-    `--app=${url}`,
-    '--window-size=1180,860',
-  ], { stdio: 'ignore', detached: true });
-  child.on('error', () => {});
-  child.unref();
-  return child;
 }
 
 export async function attachPage(port, { urlIncludes = '', timeoutMs = 20_000 } = {}) {
@@ -241,27 +227,6 @@ export async function revealWindow({ port, wsPath, urlIncludes = '', left = 90, 
 /**
  * 把某个页面所在的窗口最小化（预热出来的浏览器用它：不占屏幕、任务栏点了还能回来）。
  */
-export async function hideWindow({ port, wsPath, urlIncludes = '' }) {
-  const browser = await CDP.connect(`ws://127.0.0.1:${port}${wsPath}`, { timeoutMs: 5000 }).catch(() => null);
-  if (!browser) return false;
-  try {
-    const { targetInfos } = await browser.send('Target.getTargets');
-    const page = targetInfos?.find((t) => t.type === 'page' && (t.url || '').includes(urlIncludes));
-    if (!page) return false;
-    const { windowId } = await browser.send('Browser.getWindowForTarget', { targetId: page.targetId });
-    const { bounds } = await browser.send('Browser.getWindowBounds', { windowId }).catch(() => ({ bounds: null }));
-    if (bounds?.windowState === 'minimized') return false;
-    // 收起来就是最小化，不是挪到屏幕外：屏幕外的窗口在任务栏里点了不出现，
-    // 用户会以为“打不开”；最小化的窗口点一下就回来。
-    await browser.send('Browser.setWindowBounds', { windowId, bounds: { windowState: 'minimized' } });
-    return true;
-  } catch {
-    return false;
-  } finally {
-    browser.close();
-  }
-}
-
 export async function createTarget({ port, wsPath, url }) {
   if (!wsPath) throw new Error('缺少 browser ws 路径，无法新开标签页');
   const browser = await CDP.connect(`ws://127.0.0.1:${port}${wsPath}`);
@@ -310,48 +275,3 @@ export async function closeBrowser({ port, wsPath, proc, timeoutMs = 6000 } = {}
 }
 
 /** 把应用界面窗口提到最前（切换浏览器后让用户一眼看到）。 */
-export async function focusAppWindow({ port, url, timeoutMs = 5000 }) {
-  const want = String(url || '').replace(/\/$/, '');
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const pages = await listPages(port).catch(() => null);
-    const page = pages?.find((p) => p.type === 'page' && (p.url || '').startsWith(want));
-    if (page?.webSocketDebuggerUrl) {
-      const cdp = await CDP.connect(page.webSocketDebuggerUrl, { timeoutMs: 3000 }).catch(() => null);
-      if (cdp) {
-        await cdp.send('Page.bringToFront').catch(() => {});
-        cdp.close();
-        return true;
-      }
-    }
-    await sleep(300);
-  }
-  return false;
-}
-
-/**
- * 同一个界面地址只留一个窗口。
- * Edge/Chrome 的 --app= 每次启动都新开一个，用户多点两下 exe 就会攒出
- * 两三个一模一样的「Web Agent」窗口，任务栏也分成好几个。
- */
-export async function dedupeAppWindows({ port, wsPath, url }) {
-  const browser = await CDP.connect(`ws://127.0.0.1:${port}${wsPath}`, { timeoutMs: 5000 }).catch(() => null);
-  if (!browser) return 0;
-  try {
-    const { targetInfos } = await browser.send('Target.getTargets');
-    // 只认这个工作台自己的界面窗口：地址是当前这个服务的，或标题就叫 Web Agent
-    // （服务已经退掉的那些窗口标题还在，地址却打不开了）。保留一条，其余关掉。
-    const mine = (t) => t.type === 'page'
-      && ((t.url || '').startsWith(url) || t.title === 'Web Agent' || /^https?:\/\/127\.0\.0\.1:\d+\/?$/.test(t.url || ''));
-    const pages = (targetInfos || []).filter(mine);
-    pages.sort((a, b) => ((b.url || '').startsWith(url) ? 1 : 0) - ((a.url || '').startsWith(url) ? 1 : 0));
-    for (const extra of pages.slice(1)) {
-      await browser.send('Target.closeTarget', { targetId: extra.targetId }).catch(() => {});
-    }
-    return Math.max(0, pages.length - 1);
-  } catch {
-    return 0;
-  } finally {
-    browser.close();
-  }
-}

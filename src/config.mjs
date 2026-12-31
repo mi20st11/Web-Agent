@@ -35,13 +35,28 @@ export async function loadConfig() {
   }
 }
 
-export async function saveConfig(patch) {
+// 串行执行读-改-写，避免两个调用互相覆盖；临时文件名带 pid+随机串，防并发碰撞
+let saveChain = Promise.resolve();
+let tmpSeq = 0;
+
+export function saveConfig(patch) {
+  const run = saveChain.then(() => writeConfig(patch), () => writeConfig(patch));
+  saveChain = run.catch(() => {});
+  return run;
+}
+
+async function writeConfig(patch) {
   const current = await loadConfig();
   const next = { ...current, ...patch };
   await fsp.mkdir(path.dirname(FILE), { recursive: true });
-  const tmp = `${FILE}.tmp`;
+  const tmp = `${FILE}.${process.pid}-${Date.now()}-${tmpSeq++}.tmp`;
   await fsp.writeFile(tmp, JSON.stringify(next, null, 2), 'utf8');
-  await fsp.rename(tmp, FILE);
+  try {
+    await fsp.rename(tmp, FILE);
+  } catch (err) {
+    await fsp.unlink(tmp).catch(() => {});
+    throw err;
+  }
   return next;
 }
 
@@ -118,10 +133,10 @@ export async function writeInstance(data) {
   await fsp.writeFile(file, body, 'utf8');
 }
 
-export async function clearInstance() {
+export async function clearInstance(force = false) {
   try {
     const data = await readInstance();
-    if (data && data.pid !== process.pid) return; // 别人的锁，别动
+    if (!force && data && data.pid !== process.pid) return; // 别人的锁，别动
     await fsp.unlink(instanceFile());
   } catch { /* 已经没了 */ }
 }

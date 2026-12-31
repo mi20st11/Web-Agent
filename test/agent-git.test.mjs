@@ -1,5 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
 import fsp from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
@@ -99,4 +100,50 @@ test('没开 Git 快照时，restore 明确拒绝而不是乱动文件', async (
   assert.equal(back.ok, false);
   assert.match(back.error, /Git/);
   assert.equal(await fsp.readFile(path.join(workspace, 'a.txt'), 'utf8'), 'new');
+});
+
+test('伪工具调用不执行：自动纠偏重发正确格式后写入', async (t) => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wa-agent-'));
+  const workspace = path.join(dir, 'ws');
+  await fsp.mkdir(workspace);
+  const site = fakeSite([
+    '好的\n<toolcall> write {"path":"bad.txt"}\n坏格式\n</toolcall>',
+    '```tool\nwrite {"path":"good.txt"}\n正确\n```',
+    '写完了',
+  ]);
+  const agent = new Agent({ site, workspace, settings: { autoApprove: true, maxSteps: 5 } });
+  t.after(async () => {
+    agent.dispose();
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rm(workspaceStateDir(workspace), { recursive: true, force: true });
+  });
+  const r = await agent.send('写文件');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(site.seen.length, 3);
+  assert.match(site.seen[1], /【格式错误，未执行】/);
+  await assert.rejects(fs.stat(path.join(workspace, 'bad.txt')));
+  assert.equal(await fsp.readFile(path.join(workspace, 'good.txt'), 'utf8'), '正确');
+  const notices = agent.timeline.filter((x) => x.type === 'notice');
+  assert.ok(notices.some((n) => /重发（第 1 次）/.test(n.text)));
+});
+
+test('连续两次纠偏仍跑偏就停下，不再调用模型也不执行', async (t) => {
+  const dir = await fsp.mkdtemp(path.join(os.tmpdir(), 'wa-agent-'));
+  const workspace = path.join(dir, 'ws');
+  await fsp.mkdir(workspace);
+  const bad = '<toolcall> write {"path":"bad.txt"}\n坏格式\n</toolcall>';
+  const site = fakeSite([bad, bad, bad, '不该走到这里']);
+  const agent = new Agent({ site, workspace, settings: { autoApprove: true, maxSteps: 10 } });
+  t.after(async () => {
+    agent.dispose();
+    await fsp.rm(dir, { recursive: true, force: true });
+    await fsp.rm(workspaceStateDir(workspace), { recursive: true, force: true });
+  });
+  const r = await agent.send('写文件');
+  assert.equal(r.ok, true, r.error);
+  assert.equal(site.seen.length, 3);
+  await assert.rejects(fs.stat(path.join(workspace, 'bad.txt')));
+  assert.equal(agent.timeline.some((x) => x.type === 'tool'), false);
+  const notices = agent.timeline.filter((x) => x.type === 'notice');
+  assert.ok(notices.some((n) => /停止执行/.test(n.text)));
 });

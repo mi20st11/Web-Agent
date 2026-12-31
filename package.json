@@ -1,6 +1,6 @@
 {
   "name": "web-agent",
-  "version": "0.3.0",
+  "version": "1.2.0",
   "description": "用网页版 DeepSeek / Gemini 当你电脑上的编程代理，零 API Key，零依赖。",
   "type": "module",
   "main": "web-agent.mjs",
@@ -10,7 +10,9 @@
   "scripts": {
     "start": "node web-agent.mjs",
     "test": "node --test \"test/*.test.mjs\"",
-    "test:unit": "node --test \"test/protocol.test.mjs\" \"test/policy.test.mjs\" \"test/exec.test.mjs\" \"test/git.test.mjs\" \"test/agent-git.test.mjs\" \"test/prompt.test.mjs\" \"test/site-continue.test.mjs\"",
+    "test:unit": "node --test \"test/protocol.test.mjs\" \"test/policy.test.mjs\" \"test/exec.test.mjs\" \"test/git.test.mjs\" \"test/agent-git.test.mjs\" \"test/prompt.test.mjs\" \"test/site-continue.test.mjs\" \"test/agent-autocontinue.test.mjs\"",
+    "build:ui": "vite build",
+    "build:host": "node build/build-ui-host.mjs",
     "build:exe": "node build/build-exe.mjs",
     "pack:md": "node build/pack-md.mjs"
   },
@@ -18,5 +20,10 @@
     "node": ">=22"
   },
   "license": "AGPL-3.0-only",
-  "private": false
+  "private": false,
+  "devDependencies": {
+    "@vitejs/plugin-vue": "^5.2.4",
+    "vite": "^6.4.6",
+    "vue": "^3.5.48"
+  }
 }

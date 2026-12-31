@@ -3,12 +3,13 @@
 // 工程目录可以在界面里选，选完会记住，下次直接进来。
 
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
-import { spawnSync } from 'node:child_process';
+import { spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  DEEPSEEK_URL, GEMINI_URL, attachPage, browserName, browserWsPath, closeBrowser, createTarget, defaultProfileDir, dedupeAppWindows, findBrowser,
-  focusAppWindow, focusTarget, hideWindow, launchBrowser, listPages, openAppWindow, readPortFile, revealWindow,
+  DEEPSEEK_URL, GEMINI_URL, attachPage, browserName, browserWsPath, closeBrowser, createTarget, defaultProfileDir, findBrowser,
+  focusTarget, launchBrowser, listPages, revealWindow,
 } from './src/browser.mjs';
 import { DeepSeekSite } from './src/site.mjs';
 import { GeminiSite } from './src/gemini.mjs';
@@ -21,7 +22,7 @@ import { openLog, teeConsole } from './src/log.mjs';
 process.stdout.on('error', () => {});
 process.stderr.on('error', () => {});
 
-const VERSION = '0.3.0';
+const VERSION = '1.2.0';
 
 /** 支持的网页对话站点。加新站点只要在这里补一项 + 一个适配文件。 */
 const SITES = {
@@ -115,9 +116,9 @@ function help() {
       --browser <名字>    默认用 edge 还是 chrome（进界面后也能换），也可以给可执行文件路径
       --profile <dir>     浏览器 profile 目录（默认按浏览器分开存）
       --auto              自动批准危险命令（默认关闭）
-      --no-window         不自动打开应用窗口
+      --no-window         不自动打开界面窗口（WebView2 宿主）
       --keep-browser      退出时保留浏览器
-      --no-recover        浏览器关掉后不自动重开
+      --no-recover        兼容旧参数；浏览器关掉后本来就不自动重开
       --force             忽略单实例检查，再开一个独立实例
       --headless          无头浏览器，仅调试用
       --cdp <port>        接入已有的调试端口，不自己启动浏览器
@@ -129,19 +130,14 @@ function help() {
 登录态存在独立 profile 里，之后启动直接可用。`);
 }
 
-/**
- * 界面已经在跑时，把那个窗口摆到前面 —— 不能再开一个。
- * Edge/Chrome 的 --app= 每次启动都新开窗口，用户多点两下 exe 就会攒出一排
- * 一模一样的「Web Agent」，所以这里先聚焦，顺手关掉重复的。
- */
-async function focusExistingApp({ profileDir, url }) {
-  const info = await readPortFile(profileDir).catch(() => null);
-  if (!info?.port) return false;
-  const ok = await focusAppWindow({ port: info.port, url }).catch(() => false);
-  if (!ok) return false;
-  await dedupeAppWindows({ port: info.port, wsPath: info.wsPath, url }).catch(() => {});
-  await revealWindow({ port: info.port, wsPath: info.wsPath, urlIncludes: url, left: 10, top: 10 }).catch(() => {});
-  return true;
+// 单实例只信任 http://127.0.0.1:<port>/ 这种本地回环地址，防止 instance.json 被改成任意 URL 后去探测/接管。
+function isLoopbackInstanceUrl(raw) {
+  try {
+    const u = new URL(raw);
+    return u.protocol === 'http:' && u.hostname === '127.0.0.1' && /^\d+$/.test(u.port) && u.pathname === '/' && !u.username && !u.password;
+  } catch {
+    return false;
+  }
 }
 
 async function main() {
@@ -182,10 +178,6 @@ async function main() {
 
   // 旧版本在工程里留下的 .web-agent（只含运行数据）搬走后清掉
   if (workspace) await absorbLegacyState(workspace).catch(() => {});
-  const instructionsFile = workspace ? path.join(workspace, '.web-agent', 'instructions.md') : '';
-  const instructions = instructionsFile && fs.existsSync(instructionsFile)
-    ? fs.readFileSync(instructionsFile, 'utf8').trim()
-    : '';
 
   // 浏览器先定位好，界面可以先开，连接在后台慢慢来。
   // 用户可以在界面里换浏览器；换的时候会关掉当前窗口，用新 profile 重连。
@@ -232,9 +224,10 @@ async function main() {
     settings: {
       autoApprove: opts.auto,
       maxSteps: opts.maxSteps,
-      instructions,
       gitEnabled: Boolean(stored.gitEnabled),
       promptProfile: stored.promptProfile || 'auto',
+      userName: stored.userName || '',
+      userAvatar: stored.userAvatar || '',
     },
   });
   const savedConfig = stored;
@@ -242,14 +235,67 @@ async function main() {
   agent.recent = (Array.isArray(savedConfig.recent) ? savedConfig.recent : [])
     .filter((p) => fs.statSync(p, { throwIfNoEntry: false })?.isDirectory());
 
-  // 打包成单 exe 后没有模块路径，界面 HTML 已经内联，uiDir 只作兜底。
+  // 打包成单 exe 后没有模块路径，界面 HTML/资源已经内联进 src/ui-asset.mjs，uiDir 只作兜底。
   let here = process.cwd();
   try { here = path.dirname(fileURLToPath(import.meta.url)); } catch { /* 单 exe 环境 */ }
-  const uiDir = path.join(here, 'ui');
+  const uiDir = path.join(here, 'ui', 'dist');
+  let uiHtml = null;
+  let uiFiles = null;
+  try {
+    ({ UI_HTML: uiHtml, UI_FILES: uiFiles } = await import('./src/ui-asset.mjs'));
+  } catch {
+    // 源码运行时没有这个文件，照常从 ui/dist 读
+  }
   // opened 记着这次运行里起过的所有浏览器，换浏览器时旧的留着不关，退出时一起收。
   const runtime = { launched: null, port: 0, wsPath: '', match: '', opened: [], switching: false };
-  let uiWindowPort = 0; // 界面窗口开在哪个调试端口上，换浏览器时不再另开
-  let warmStarted = false; // 另一个浏览器只预热一次
+  // 界面窗口是独立的 WebView2 宿主（Web Agent UI.exe），不寄居在被控浏览器里：
+  // 换浏览器/关 AI 浏览器/重启 AI 浏览器都不会动它，SSE 一直连着。
+  let uiHostProc = null;
+  const uiHostStateFile = path.join(
+    process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'),
+    'WebAgent',
+    'web-agent-ui-host.txt',
+  );
+  const uiHostExe = () => {
+    // 缓存里解包出来的宿主在 ui-host/；源码运行时先看 build/ui-host/，再看项目根目录。
+    const candidates = [
+      path.join(here, 'ui-host', 'Web Agent UI.exe'),
+      path.join(here, 'build', 'ui-host', 'Web Agent UI.exe'),
+      path.join(here, 'Web Agent UI.exe'),
+    ];
+    for (const p of candidates) { try { if (fs.statSync(p).isFile()) return p; } catch { /* 下一个 */ } }
+    return '';
+  };
+  const uiHostAlive = () => {
+    try {
+      const pid = Number(fs.readFileSync(uiHostStateFile, 'utf8').split(/\r?\n/)[0]);
+      if (!pid || pid === process.pid) return false;
+      process.kill(pid, 0);
+      return true;
+    } catch { return false; }
+  };
+  const spawnUiHost = (url) => {
+    if (!opts.window || opts.headless || !url) return null;
+    const exe = uiHostExe();
+    if (!exe) { console.warn('  提示    没找到 Web Agent UI.exe，请手动打开上面的界面地址'); return null; }
+    if (uiHostProc && !uiHostProc.killed) return uiHostProc;
+    uiHostProc = spawn(exe, [url], { detached: true, stdio: 'ignore' });
+    uiHostProc.once('exit', () => {
+      // 宿主自己发现已有窗口时会聚焦后立刻退出，这种情况不算用户关界面。
+      setTimeout(() => { if (!closing && !uiHostAlive()) shutdown(0, '界面关闭'); }, 500);
+    });
+    uiHostProc.unref();
+    return uiHostProc;
+  };
+  /** 把已存在的界面宿主叫到前台（再次双击 exe 时用）：宿主自己会聚焦已有窗口并退出。 */
+  const focusUiHost = async () => {
+    const exe = uiHostExe();
+    if (!exe) return;
+    let url = '';
+    try { url = (fs.readFileSync(uiHostStateFile, 'utf8').split(/\r?\n/)[1] || '').trim(); } catch { /* 没记录 */ }
+    if (!url) return;
+    try { spawn(exe, [url], { detached: true, stdio: 'ignore' }).unref(); } catch { /* 忽略 */ }
+  };
 
   const browserState = () => ({
     name: info.name,
@@ -261,44 +307,19 @@ async function main() {
   // 同一时间只跑一个：第二次启动把已有界面调出来，避免两个实例抢同一个浏览器 profile
   if (!opts.force) {
     const prev = await readInstance().catch(() => null);
-    if (prev?.pid && prev.url && prev.version === VERSION) {
-      let alive = await fetch(`${prev.url}api/health`, { signal: AbortSignal.timeout(1500) })
+    if (prev?.pid && prev.url && prev.version === VERSION && isLoopbackInstanceUrl(prev.url)) {
+      const health = await fetch(`${prev.url}api/health`, { signal: AbortSignal.timeout(1500) })
         .then((r) => (r.ok ? r.json() : null)).catch(() => null);
-      // 界面还活着但浏览器已经断开（用户关了对话窗口、Chrome 崩了）时，不能只是把界面调出来：
-      // 那样既没有对话窗口，也没有模型列表，看起来就是“打开没反应”。接管它，重开浏览器。
-      if (alive && alive.connection !== 'ready') {
-        await new Promise((r) => setTimeout(r, 1500));
-        const again = await fetch(`${prev.url}api/health`, { signal: AbortSignal.timeout(1500) })
-          .then((r) => (r.ok ? r.json() : null)).catch(() => null);
-        if (again && again.connection === 'ready') {
-          alive = again;
-        } else {
-          console.log(`\n  上一个实例的浏览器已经断开（界面还占着 ${prev.url}），正在接管…`);
-          try { spawnSync('taskkill', ['/PID', String(prev.pid), '/T', '/F'], { stdio: 'ignore' }); } catch { /* 已经退出 */ }
-          await clearInstance().catch(() => {});
-          alive = null;
-        }
-      }
+      // 只认本地回环地址上、由同一个 pid 提供的 Web Agent 服务；不匹配就不接管、也不杀进程。
+      const alive = health && health.app === 'web-agent' && health.pid === prev.pid ? health : null;
       if (alive) {
-        const prevName = prev.browser || info.name;
-        const prevExe = opts.cdp ? '' : (() => { try { return findBrowser(prevName); } catch { return ''; } })();
-        const prevDir = prev.profileDir || (prevExe ? defaultProfileDir(browserName(prevExe)) : '');
-        if (opts.window && !opts.headless && prevExe && prevDir) {
-          const shown = await focusExistingApp({ profileDir: prevDir, url: prev.url });
-          if (!shown) openAppWindow({ exe: prevExe, profileDir: prevDir, url: prev.url });
-        }
+        // 已经有一个 Web Agent 在跑：把它的界面窗口叫到前面就够了，不再碰被控浏览器。
+        if (opts.window && !opts.headless) await focusUiHost();
         console.log(`\n  Web Agent 已经在跑：${prev.url}`);
         console.log('  已经把这个界面调出来了。要再开一个独立实例，加 --force。\n');
         return;
       }
     }
-  }
-
-  let uiHtml = null;
-  try {
-    ({ UI_HTML: uiHtml } = await import('./src/ui-asset.mjs'));
-  } catch {
-    // 源码运行时没有这个文件，照常从 ui/index.html 读
   }
 
   // 界面上的「网页端」下拉：同一个对话窗口导航过去，不重开浏览器。
@@ -347,6 +368,7 @@ async function main() {
       }
       if (!landed) throw new Error(`打不开 ${def.label}：页面没加载出来（网络断了？）`);
       agent.site = def.create(tab, { url: siteUrl });
+      agent.resetSession();
       await saveConfig({ site: key });
       agent.setConnection('connecting', `正在打开 ${def.label}`);
       // 不在这里等页面加载完：网络慢或站点打不开时也能马上把下拉切过去，
@@ -370,6 +392,7 @@ async function main() {
     agent,
     uiDir,
     uiHtml,
+    uiFiles,
     port: opts.port,
     browser: {
       get: browserState,
@@ -381,13 +404,32 @@ async function main() {
     },
     version: VERSION,
     onFocus: async () => {
-      const ok = await focusTarget({ port: runtime.port, wsPath: runtime.wsPath, urlIncludes: runtime.match });
-      // 无缝切换时对话窗口被收在屏幕外，这里搬回来（在屏上的窗口不会被动）。
-      await revealWindow({ port: runtime.port, wsPath: runtime.wsPath, urlIncludes: runtime.match }).catch(() => {});
-      return ok;
+      // IMP-03：只有用户主动点「打开对话窗口」才按需拉起/切回对话页，平时绝不自动重开。
+      const label = info.name === 'chrome' ? 'Chrome' : 'Edge';
+      const alive = runtime.port && !!await browserWsPath(runtime.port).catch(() => null);
+      if (alive && agent.site?.cdp && !agent.site.cdp.closed) {
+        const ok = await focusTarget({ port: runtime.port, wsPath: runtime.wsPath, urlIncludes: runtime.match }).catch(() => false);
+        if (ok) {
+          await revealWindow({ port: runtime.port, wsPath: runtime.wsPath, urlIncludes: runtime.match }).catch(() => {});
+          return true;
+        }
+      }
+      // 浏览器或对话页不在了：重新连一次（connect 会按需启动浏览器并开对话页）。
+      if (opts.cdp && !alive) {
+        agent.setConnection('error', `端口 ${opts.cdp} 上没有浏览器，请手动启动`);
+        return false;
+      }
+      agent.setConnection('connecting', `正在打开 ${siteDef.label} 对话窗口`);
+      try {
+        await connect();
+        return true;
+      } catch (err) {
+        agent.setConnection('error', `打不开 ${label} 对话窗口：${err.message}`);
+        return false;
+      }
     },
-    onWarm: () => warmOther(),
   });
+  spawnUiHost(server.url);
 
   console.log(`\n  Web Agent ${VERSION}`);
   console.log(`  工作区  ${agent.workspace || '（还没选，进界面里选）'}`);
@@ -410,62 +452,19 @@ async function main() {
   }
 
   let closing = false;
-  let recovering = false;
   const sleep = (ms) => new Promise((r) => { const t = setTimeout(r, ms); t.unref?.(); });
 
-  // 浏览器进程没了（用户关窗口、浏览器崩溃）时，自己把连接拉回来。
-  const recover = async (reason, { quick = false } = {}) => {
-    if (closing || recovering || opts.noRecover) return;
-    recovering = true;
-    try {
-      const match = runtime.match || siteDef.match;
-      // Chrome 启动器会先退出、真正的浏览器进程稍后才接手端口。
-      // 多等几秒再判断，避免把“进程交接”误当成崩溃、重复开窗口。
-      let hasPage = false;
-      for (let i = 0; i < (quick ? 0 : 6) && !hasPage; i++) {
-        const pages = await listPages(runtime.port).catch(() => null);
-        hasPage = !!pages?.some((p) => (p.url || '').includes(match));
-        if (!hasPage) await sleep(400);
-      }
-      // 浏览器还活着、只是页面那条 CDP 连接断了（对话窗口被关掉、标签页崩了）：
-      // 重新接上页面就够了，别把整个浏览器重启掉（界面窗口也在里面）。
-      const anyPage = !!(await listPages(runtime.port).catch(() => null))?.some((p) => p.type === 'page');
-      if (hasPage || anyPage) {
-        if (hasPage && agent.site?.cdp && !agent.site.cdp.closed) return;
-        agent.setConnection('connecting', '正在重新接上页面');
-        for (let i = 0; i < 3 && !closing; i++) {
-          try {
-            await connect();
-            return;
-          } catch (err) {
-            console.warn(`  重新连接失败：${err.message}`);
-            await sleep(1000 * (i + 1));
-          }
-        }
-      }
-      // 界面窗口和浏览器是一体的：浏览器没了就说明用户想退出了。
-      // 这里要是再把它拉起来，用户关一次就重开一次，永远退不掉。
-      if (opts.window && !opts.headless && !opts.cdp && !opts.keepBrowser) {
-        await shutdown(0, '浏览器已关闭');
-        return;
-      }
-      console.warn(`  浏览器不可用（${reason}），正在恢复…`);
-      agent.push({ type: 'notice', text: '浏览器窗口关掉了，正在重新打开…' });
-      agent.setConnection('connecting', '正在重新打开浏览器');
-      for (let i = 0; i < 3 && !closing; i++) {
-        await sleep(1200 * (i + 1));
-        while (agent.busy && !closing) await sleep(2000); // 别在任务中途换页面
-        try {
-          await connect();
-          return;
-        } catch (err) {
-          console.warn(`  恢复失败：${err.message}`);
-        }
-      }
-      agent.setConnection('error', '浏览器反复退出，请重启程序');
-    } finally {
-      recovering = false;
-    }
+  // IMP-03：浏览器/页面被关掉时不再自动重开，只断开 CDP 并把顶栏状态标成未连接（红灯）。
+  // 重新拉起浏览器只在用户主动点「打开对话窗口」（/api/focus）或再次发消息时按需发生。
+  const recover = async (reason) => {
+    if (closing) return;
+    try { agent.site?.cdp?.close?.(); } catch { /* 已关闭 */ }
+    agent.site = placeholder;
+    runtime.port = 0;
+    runtime.wsPath = '';
+    const label = info.name === 'chrome' ? 'Chrome' : 'Edge';
+    agent.setConnection('error', `${label} 已关闭（${reason}）。点「打开对话窗口」重新连接`);
+    console.warn(`  连接断开：${reason}`);
   };
 
   const watch = (launch) => {
@@ -475,42 +474,6 @@ async function main() {
       if (closing || runtime.launched?.proc !== proc) return;
       setTimeout(() => recover('浏览器进程退出'), 1200);
     });
-  };
-
-  // 界面窗口跟着当前浏览器走：同一个浏览器里只开一个，换浏览器时在新浏览器里开一个，
-  // 然后再把旧浏览器关掉，用户始终只看见一个 Web Agent 窗口。
-  const hasUiPage = async (port) => {
-    const pages = await listPages(port).catch(() => null);
-    return !!pages?.some((p) => (p.url || '').startsWith(server.url));
-  };
-
-  const ensureAppWindow = async (port, wsPath, { create = false } = {}) => {
-    if (!opts.window || opts.headless || !info.profileDir) return 0;
-    if (await hasUiPage(port)) {
-      uiWindowPort = port;
-      await focusTarget({ port, wsPath, urlIncludes: server.url }).catch(() => {});
-      // 预热过的浏览器窗口开在屏幕外，界面窗口会继承那个位置：任务栏有图标但点不出来。
-      await revealWindow({ port, wsPath, urlIncludes: server.url, left: 10, top: 10 }).catch(() => {});
-      await dedupeAppWindows({ port, wsPath, url: server.url }).catch(() => {});
-      return port;
-    }
-    if (!create || uiWindowPort === port) return 0;
-    openAppWindow({ exe: info.exe, profileDir: info.profileDir, url: server.url });
-    // 开窗口是异步的，马上查一定查不到；必须等界面页真的出现，否则后面
-    // watchUiWindow 会把“还没出来”当成“界面被关了”，直接把整个程序退出。
-    for (let i = 0; i < 20; i++) {
-      await sleep(300);
-      if (await hasUiPage(port)) {
-        uiWindowPort = port;
-        // 新窗口会落在上次的位置（可能和对话窗口完全重叠），摆到左上角分开。
-        await revealWindow({ port, wsPath, urlIncludes: server.url, left: 10, top: 10, force: true }).catch(() => {});
-        // 以前几次启动留下的界面窗口（地址是别的端口、已经打不开了）顺手清掉，
-        // 任务栏只留当前这一个。
-        await dedupeAppWindows({ port, wsPath, url: server.url }).catch(() => {});
-        return port;
-      }
-    }
-    return 0;
   };
 
   const connect = async ({ closeOld = null } = {}) => {
@@ -560,21 +523,15 @@ async function main() {
     // 页面这条连接断了（对话窗口被关掉、标签页崩了）时自己重连，不用用户重开程序。
     cdp.on('__close', () => {
       if (closing || agent.site?.cdp !== cdp) return;
-      agent.setConnection('connecting', '连接断开了，正在重连');
-      setTimeout(() => recover('页面连接断开', { quick: true }), 300);
+      recover('页面连接断开');
     });
 
-    // 对话页接上之后再开界面窗口：两个 Chrome 进程同时对着一个 profile 抢启动
-    // 会多出一个 about:blank 目标，接上去就是空白页。
-    // 新浏览器里界面窗口开出来了才关旧的：任何时刻都只有一个浏览器，
-    // 任务栏里不会留下点不开的图标。
-    const uiPort = await ensureAppWindow(port, wsPath, { create: true });
-    if (closeOld?.port && uiPort) {
+    // 换浏览器时界面窗口是独立的 WebView2 宿主，不跟着搬；
+    // 等新浏览器连上了再把旧 AI 浏览器关掉。
+    if (closeOld?.port) {
       await closeBrowser({ port: closeOld.port, wsPath: closeOld.wsPath, proc: closeOld.proc, timeoutMs: 800 }).catch(() => {});
       runtime.opened = runtime.opened.filter((l) => l !== closeOld);
       console.log('  浏览器  旧窗口已关闭');
-    } else if (closeOld?.port) {
-      console.log('  浏览器  新窗口还没出来，旧浏览器先留着');
     }
     // 浏览器会记住上次窗口位置；以前挪到屏幕外的那些位置会被恢复成“半个窗在屏幕外”，
     // 任务栏点了也像打不开。接上之后统一摆回屏幕内。
@@ -586,11 +543,6 @@ async function main() {
     const page = await agent.site.waitReady({ timeoutMs: info.switching ? 2_500 : 20_000 }).catch(() => null);
     await agent.refreshPage().catch(() => {});
 
-    if (opts.window && !opts.headless) {
-      // 界面窗口在哪儿就调哪儿回前台；想看对话窗口时点侧栏的「打开 X 窗口」。
-      const uiPort = uiWindowPort || port;
-      await focusAppWindow({ port: uiPort, url: server.url }).catch(() => {});
-    }
     if (page?.storageBlocked) {
       console.log(`  注意    浏览器禁用了网站数据，${siteDef.label} 可能加载不出来（检查 Cookie 设置）`);
     } else if (page?.signedOut) {
@@ -607,7 +559,9 @@ async function main() {
       if (agent.busy) return;
       const state = agent.connection;
       if (state === 'ready' || state === 'signed-out' || state === 'connecting') return;
-      await agent.site?.cdp?.send('Page.reload', { ignoreCache: true }, { timeoutMs: 5_000 }).catch(() => {});
+      const cdp = agent.site?.cdp;
+      if (!cdp || cdp.closed) return; // 浏览器被关了：不要每隔 15 秒重载一次空白页
+      await cdp.send('Page.reload', { ignoreCache: true }, { timeoutMs: 5_000 }).catch(() => {});
       await agent.refreshPage().catch(() => {});
     }, 15_000);
     timer.unref?.();
@@ -629,54 +583,6 @@ async function main() {
     if (!pages) return;
     await closeBrowser({ port, wsPath }).catch(() => {});
     console.log(`  清理    关掉了上次留下的 ${other}`);
-  };
-
-  /** 界面窗口就是主窗口：关掉它（两秒内没再出现）就整个退出，不留后台。 */
-  const watchUiWindow = () => {
-    if (!opts.window || opts.headless || !uiWindowPort) return;
-    let misses = 0;
-    const timer = setInterval(async () => {
-      // 换浏览器时界面窗口正在搬，别在这里把程序数没了。
-      if (runtime.switching) return;
-      const pages = await listPages(uiWindowPort).catch(() => null);
-      // 浏览器自己没了：界面随之消失，程序和浏览器一起退出（别等 recover 把它拉回来）。
-      if (!pages) {
-        if (++misses >= 2) { clearInterval(timer); shutdown(0, '浏览器已关闭'); }
-        return;
-      }
-      if (pages.some((p) => (p.url || '').startsWith(server.url))) { misses = 0; return; }
-      if (++misses >= 2) { clearInterval(timer); shutdown(0, '界面关闭'); }
-    }, 2_000);
-    timer.unref?.();
-  };
-
-  /** 把另一个浏览器也启动好（窗口开在屏幕外），换过去时只差把窗口搬回来。
-   *  只在用户摸到浏览器下拉时调（/api/warm），启动时不自动开第二个浏览器。 */
-  const warmOther = async () => {
-    if (warmStarted) return;
-    warmStarted = true;
-    if (opts.cdp || opts.headless || !opts.window || !info.profileDir) return;
-    const other = info.name === 'chrome' ? 'edge' : 'chrome';
-    if (!['edge', 'chrome'].includes(other)) return;
-    const otherProfile = defaultProfileDir(other);
-    if (otherProfile === info.profileDir) return;
-    const exe = findBrowser(other);
-    if (!exe) return;
-    try {
-      // 开在屏幕外：页面照样加载好，但用户看不见这个窗口；切过去时再搬到正常位置。
-      const launch = await launchBrowser({
-        exe,
-        profileDir: otherProfile,
-        url: siteUrl,
-        timeoutMs: 20_000,
-        extraArgs: ['--window-position=-32000,-32000', '--window-size=1280,860'],
-      });
-      if (launch.spawned && !runtime.opened.includes(launch)) runtime.opened.push(launch);
-      // 预热出来的窗口也别晾在屏幕外：最小化放着，任务栏点了能出来，也不占地方。
-      if (launch.spawned) {
-        await hideWindow({ port: launch.port, wsPath: launch.wsPath, urlIncludes: siteDef.match }).catch(() => {});
-      }
-    } catch { /* 预热失败不影响主流程，真要切的时候再冷启动 */ }
   };
 
   /** 运行时换浏览器：关掉当前窗口，用新 profile 重新连。 */
@@ -703,9 +609,9 @@ async function main() {
       info.name = browserName(info.exe);
       info.profileDir = defaultProfileDir(info.name);
       await saveConfig({ browser: info.name });
-      // 新浏览器接上、界面窗口搬过去之后，把旧浏览器关掉：只剩一个浏览器，
-      // 任务栏里的图标也都能正常打开。
+      // 新浏览器接上之后把旧 AI 浏览器关掉；界面窗口（WebView2 宿主）全程不动。
       await connect({ closeOld: old });
+      agent.resetSession();
       await writeInstance({
         port: server.port,
         url: server.url,
@@ -742,7 +648,6 @@ async function main() {
     try {
       await connect();
       await closeStaleBrowser().catch(() => {});
-      watchUiWindow();
       watchPage();
     } catch (err) {
       // 窗口模式下浏览器起不来就真的没有界面了：重试一次，还不行就退出，别留个后台僵尸。
@@ -766,6 +671,7 @@ async function main() {
     console.log(`\n  正在退出…${why ? `（${why}）` : ''}`);
     agent.dispose();
     await server.close().catch(() => {});
+    try { if (uiHostProc && !uiHostProc.killed) { uiHostProc.kill(); } } catch { /* 宿主可能已退出 */ }
     if (!opts.keepBrowser) {
       // 换过浏览器的话这里可能有好几个，一起收掉（旧窗口是切换时故意留着的）。
       for (const launch of runtime.opened) {

@@ -11,7 +11,17 @@ function node({ cls = '', text = '', x = 0, y = 0, w = 0, h = 0, parent = null }
     parent,
     getBoundingClientRect: () => ({ x, y, left: x, top: y, width: w, height: h }),
     getAttribute: (name) => (name === 'aria-label' ? null : name === 'aria-disabled' ? null : null),
-    closest: () => null,
+    closest(sel) {
+      const groups = sel.split(',').map((s) => s.trim()).filter((s) => s.startsWith('.'));
+      for (let p = el; p; p = p.parent) {
+        const cls = String(p.className || '').split(/\s+/);
+        if (groups.some((g) => g.slice(1).split('.').every((c) => cls.includes(c)))) return p;
+      }
+      return null;
+    },
+    getClientRects: () => [{ width: 10, height: 10 }],
+    querySelector: () => null,
+    querySelectorAll: () => [],
     contains(other) {
       for (let p = other; p; p = p.parent) if (p === el) return true;
       return false;
@@ -120,4 +130,216 @@ test('页面求值抛错时当作没找到，不中断整轮回答', async () =>
   };
   const s = site(cdp, { continue: function pageContinue() { /* __CONT__ */ } });
   assert.equal(await s.clickContinue(), false);
+});
+
+test('waitAccepted：排队超时后用户消息已出现（messageCount 增加）也算发出去了', async () => {
+  let calls = 0;
+  const cdp = {
+    async evaluate() {
+      calls += 1;
+      return { streaming: false, messageCount: 3, answerCount: 0, url: 'https://chat.deepseek.com/' };
+    },
+    async send() { return {}; },
+  };
+  const s = new ChatSite(cdp, { name: '测试' });
+  s.pages = { probe: function pageProbe() { /* __PROBE__ */ } };
+  const before = { streaming: false, messageCount: 2, answerCount: 0, url: 'https://chat.deepseek.com/' };
+  assert.equal(await s.waitAccepted(before, 1_500), true);
+  assert.equal(calls, 1);
+});
+
+test('waitAccepted：用户消息不算回答（answerCount 未增时继续等待，不误判）', async () => {
+  let calls = 0;
+  const cdp = {
+    async evaluate() {
+      calls += 1;
+      return { streaming: false, messageCount: 2, answerCount: 0, url: 'https://chat.deepseek.com/' };
+    },
+    async send() { return {}; },
+  };
+  const s = new ChatSite(cdp, { name: '测试' });
+  s.pages = { probe: function pageProbe() { /* __PROBE__ */ } };
+  const before = { streaming: false, messageCount: 2, answerCount: 0, url: 'https://chat.deepseek.com/' };
+  assert.equal(await s.waitAccepted(before, 300), false);
+  assert.ok(calls >= 2);
+});
+
+test('pageProbe / pageExtract 只取助手正文，排除用户消息的 .ds-markdown；completionBar 反映完成态', async () => {
+  const mk = ({ cls = '', text = '', parent = null, top = 0, bottom = 10 }) => {
+    const el = {
+      className: cls, innerText: text, textContent: text, parentElement: parent, tagName: 'DIV',
+      getClientRects: () => [{}],
+      getBoundingClientRect: () => ({ top, bottom, left: 0, right: 100, width: 100, height: bottom - top }),
+      getAttribute: (n) => (n === 'aria-label' ? null : null),
+      querySelector: () => null,
+      appendChild() {},
+      remove() {},
+      style: {},
+      cloneNode() {
+        return { innerText: text, textContent: text, querySelectorAll: () => [], style: {} };
+      },
+      contains(other) { for (let p = other; p; p = p.parentElement) if (p === el) return true; return false; },
+      closest(sel) {
+        if (sel.includes('think-content')) return null;
+        const userSel = sel.includes('.ds-message.user') || sel.includes('.ds-collapsible-text');
+        for (let p = el; p; p = p.parentElement) {
+          if (userSel && /(^|\s)user(\s|$)/.test(String(p.className || ''))) return p;
+          if (!userSel && String(p.className || '').includes(sel.replace(/^\./, ''))) return p;
+        }
+        return null;
+      },
+    };
+    return el;
+  };
+  const editor = mk({ cls: 'editor', text: '' }); editor.tagName = 'TEXTAREA'; editor.value = '';
+  const userWrap = mk({ cls: 'ds-message user', top: 0, bottom: 40 });
+  const userMd = mk({ cls: 'ds-markdown', text: 'USER-SECRET-PROMPT', parent: userWrap, top: 5, bottom: 30 });
+  const asstWrap = mk({ cls: 'ds-message', top: 60, bottom: 200 });
+  const asstMd = mk({ cls: 'ds-markdown ds-assistant-message-main-content', text: '助手最终回答', parent: asstWrap, top: 70, bottom: 190 });
+  const copyBtn = mk({ cls: 'ds-icon-button', text: '复制', top: 210, bottom: 240 });
+  const all = [userWrap, userMd, asstWrap, asstMd];
+  const nodes = {
+    '.ds-markdown, [class*="markdown"]': [userMd, asstMd],
+    '[role="button"], button, .ds-button, [class*="ds-button--"], [class*="ds-icon-button"]': [copyBtn],
+    '.ds-message': [userWrap, asstWrap],
+  };
+  globalThis.document = {
+    title: 'DeepSeek',
+    querySelector(sel) { return sel === 'textarea#chat-input' ? editor : null; },
+    querySelectorAll(sel) {
+      if (nodes[sel]) return nodes[sel];
+      if (sel === '[role="button"]') return [];
+      return [];
+    },
+    createElement: () => mk({}),
+    body: { appendChild() {} },
+  };
+  globalThis.location = { href: 'https://chat.deepseek.com/', pathname: '/' };
+  globalThis.window = { localStorage: { getItem: () => null } };
+  const site = new DeepSeekSite({ evaluate: async () => null, send: async () => ({}) });
+  try {
+    const p = site.pages.probe();
+    assert.equal(p.answerCount, 1);
+    assert.equal(p.hasAnswer, true);
+    assert.match(p.answerHead, /助手最终回答/);
+    assert.equal(p.completionBar, true);
+    const ex = site.pages.extract();
+    assert.equal(ex.ok, true);
+    assert.match(ex.text, /助手最终回答/);
+    assert.doesNotMatch(ex.text, /USER-SECRET-PROMPT/);
+  } finally {
+    delete globalThis.document;
+    delete globalThis.location;
+    delete globalThis.window;
+  }
+});
+
+test('pageContinue 以最后一条助手回答为基准，不受用户消息的 markdown 干扰', async () => {
+  // 用户刚发完消息、回答还没出现时：页面最后是用户气泡（位于旧回答下方）。
+  // 旧回答下面留着的继续按钮在用户气泡之上；若把用户气泡当基准，lastTop 会被抬到气泡顶部，
+  // 按钮就被误判成“不在最后一条回答下面”而点不到。
+  const userWrap = node({ cls: 'ds-message user', text: '新问题', x: 0, y: 700, w: 800, h: 80 });
+  const userMd = node({ cls: 'ds-markdown', text: '新问题', x: 20, y: 705, w: 700, h: 60, parent: userWrap });
+  const oldAsst = node({ cls: 'ds-markdown', text: '旧回答', x: 20, y: 80, w: 700, h: 120 });
+  const btn = node({ cls: 'ds-button', text: '继续生成', x: 900, y: 230, w: 96, h: 32 });
+  const r = runContinue({ buttons: [btn], marks: [oldAsst, userMd] });
+  assert.deepEqual(r, { ok: true, x: 948, y: 246 });
+});
+
+test('pageContinue 识别用户消息后，新回答下面的按钮仍然能点到', async () => {
+  const userWrap = node({ cls: 'ds-message user', text: '新问题', x: 0, y: 300, w: 800, h: 80 });
+  const userMd = node({ cls: 'ds-markdown', text: '新问题', x: 20, y: 305, w: 700, h: 60, parent: userWrap });
+  const asst = node({ cls: 'ds-markdown', text: '新回答', x: 20, y: 500, w: 700, h: 200 });
+  const btn = node({ cls: 'ds-button', text: '继续生成', x: 916, y: 465, w: 96, h: 32 });
+  const r = runContinue({ buttons: [btn], marks: [userMd, asst] });
+  // 按钮 top 465 < 回答 top 500-4，原有阈值把它排除；按钮在回答底部之外。
+  assert.deepEqual(r, { ok: false });
+  const btnBelow = node({ cls: 'ds-button', text: '继续生成', x: 916, y: 710, w: 96, h: 32 });
+  const r2 = runContinue({ buttons: [btnBelow], marks: [userMd, asst] });
+  assert.deepEqual(r2, { ok: true, x: 964, y: 726 });
+});
+
+test('pageContinue 也排除 .ds-collapsible-text 里包着的用户 markdown（真实站点结构）', async () => {
+  const userWrap = node({ cls: 'ds-collapsible-text', text: '我的问题', x: 0, y: 600, w: 800, h: 80 });
+  const inner = node({ cls: 'ds-markdown', text: '我的问题', x: 20, y: 605, w: 700, h: 60, parent: userWrap });
+  const asst = node({ cls: 'ds-markdown', text: '旧回答', x: 20, y: 80, w: 700, h: 200 });
+  const staleBtn = node({ cls: 'ds-button', text: '继续生成', x: 900, y: 300, w: 96, h: 32 });
+  // 用户 markdown 被识别后排除，基准是旧回答（top 80）；按钮在旧回答下面、用户气泡上方，仍归旧回答。
+  const r = runContinue({ buttons: [staleBtn], marks: [asst, inner] });
+  assert.deepEqual(r, { ok: true, x: 948, y: 316 });
+  const above = node({ cls: 'ds-button', text: '继续生成', x: 900, y: 40, w: 96, h: 32 });
+  assert.deepEqual(runContinue({ buttons: [above], marks: [asst, inner] }), { ok: false });
+});
+
+
+test('pageProbe：思考阶段自动停住（新消息无正文、标了已停止）能识别', async () => {
+  const mk = ({ cls = '', text = '', parent = null, top = 0, bottom = 10 }) => {
+    const el = {
+      className: cls, innerText: text, textContent: text, parentElement: parent, tagName: 'DIV',
+      getClientRects: () => [{}],
+      getBoundingClientRect: () => ({ top, bottom, left: 0, right: 100, width: 100, height: bottom - top }),
+      getAttribute: () => null,
+      querySelector: () => null,
+      querySelectorAll: () => [],
+      style: {},
+      closest() { return null; },
+      contains(other) { for (let p = other; p; p = p.parentElement) if (p === el) return true; return false; },
+    };
+    return el;
+  };
+  const wrap = mk({ cls: 'ds-message', top: 60, bottom: 200 });
+  const stopped = mk({ cls: 'ds-status', text: '已停止', parent: wrap, top: 80, bottom: 100 });
+  wrap.querySelectorAll = () => [stopped];
+  wrap.querySelector = () => null;
+  const copyBtn = mk({ cls: 'ds-icon-button', text: '复制', top: 150, bottom: 170 });
+  const editor = mk({ cls: 'editor', text: '' }); editor.tagName = 'TEXTAREA'; editor.value = '';
+  globalThis.document = {
+    title: 'DeepSeek',
+    querySelector(sel) { return sel === 'textarea#chat-input' ? editor : null; },
+    querySelectorAll(sel) {
+      if (sel === '.ds-message') return [wrap];
+      if (sel === '.ds-markdown, [class*="markdown"]') return [];
+      if (sel.includes('ds-icon-button')) return [copyBtn];
+      return [];
+    },
+  };
+  globalThis.location = { href: 'https://chat.deepseek.com/', pathname: '/' };
+  globalThis.window = { localStorage: { getItem: () => null } };
+  const site = new DeepSeekSite({ evaluate: async () => null, send: async () => ({}) });
+  try {
+    const p = site.pages.probe();
+    assert.equal(p.hasAnswer, false);
+    assert.equal(p.stoppedInTurn, true);
+    assert.equal(p.latestHasActionBar, true);
+  } finally {
+    delete globalThis.document; delete globalThis.location; delete globalThis.window;
+  }
+});
+
+test('ask：新消息已出现但没有正文且标了已停止，不再干等超时，抛 AUTO_STOPPED', async () => {
+  let probes = 0;
+  const cdp = {
+    async evaluate(src) {
+      if (src.includes('__PROBE__')) {
+        probes += 1;
+        return {
+          streaming: false, messageCount: 2, answerCount: 1, hasAnswer: false, answerLen: 0,
+          stoppedInTurn: true, latestHasActionBar: true, continueAvailable: false,
+          signedOut: false, url: 'https://chat.deepseek.com/',
+        };
+      }
+      return null;
+    },
+    async send() { return {}; },
+  };
+  const s = new ChatSite(cdp, { name: '测试', timeoutMs: 20_000 });
+  s.pages = { probe: function pageProbe() { /* __PROBE__ */ } };
+  s.autoStopIdleMs = 200;
+  s.ensureReady = async () => ({ streaming: false, messageCount: 1, answerCount: 0, url: 'https://chat.deepseek.com/' });
+  s.fill = async () => {};
+  s.pressEnter = async () => {};
+  const t0 = Date.now();
+  await assert.rejects(() => s.ask('问题'), (err) => err.code === 'AUTO_STOPPED' && err.stopped === true);
+  assert.ok(Date.now() - t0 < 5_000, '应远早于 20s 超时抛出');
+  assert.ok(probes >= 2);
 });

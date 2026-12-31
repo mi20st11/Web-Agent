@@ -12,7 +12,17 @@ export class SiteError extends Error {
   }
 }
 
-const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+const sleep = (ms, signal) => new Promise((resolve, reject) => {
+  if (signal?.aborted) return reject(new DOMException('已停止', 'AbortError'));
+  const timer = setTimeout(() => { cleanup(); resolve(); }, ms);
+  const onAbort = () => { cleanup(); reject(new DOMException('已停止', 'AbortError')); };
+  const cleanup = () => { clearTimeout(timer); signal?.removeEventListener?.('abort', onAbort); };
+  signal?.addEventListener?.('abort', onAbort, { once: true });
+});
+
+const throwIfAborted = (signal) => {
+  if (signal?.aborted) throw new DOMException('已停止', 'AbortError');
+};
 
 /* ------------------------------------------------------------------ */
 /* DeepSeek：注入到页面里执行的函数（必须自包含，不能引用外部变量）     */
@@ -22,7 +32,16 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 function pageProbe() {
   const visible = (el) => !!(el && el.getClientRects().length);
   const q = (sel) => [...document.querySelectorAll(sel)].find(visible);
-
+  // 用户消息也带 .ds-markdown（mock 用 .ds-message.user，真实站点用 .ds-collapsible-text），
+  // 只认助手正文，别把用户刚发出去的那条当成新回答。
+  const isUserMarkdown = (el) => {
+    if (el.closest && el.closest('.ds-message.user, .ds-collapsible-text')) return true;
+    if (el.getAttribute && el.getAttribute('data-role') === 'user') return true;
+    for (let n = el; n; n = n.parentElement) {
+      if (/(^|\s)user(\s|$)/.test(String(n.className || ''))) return true;
+    }
+    return false;
+  };
   const editor =
     document.querySelector('textarea#chat-input') ||
     q('textarea') ||
@@ -45,12 +64,14 @@ function pageProbe() {
   ].some((sel) => q(sel)) || (!!circle && !/disabled/.test(String(circle.className)) && !editorValue.trim());
 
   const mdNodes = [...document.querySelectorAll('.ds-markdown, [class*="markdown"]')]
-    .filter((el) => visible(el) && !el.closest('.ds-think-content, [class*="think-content"]'));
+    .filter((el) => visible(el) && !el.closest('.ds-think-content, [class*="think-content"]') && !isUserMarkdown(el));
   // 去掉被其它候选包住的内层节点，只留最外层回答
   const roots = mdNodes.filter((el) => !mdNodes.some((other) => other !== el && other.contains(el)));
   const last = roots.sort(
     (a, b) => a.getBoundingClientRect().bottom - b.getBoundingClientRect().bottom,
   ).at(-1) || null;
+  // 只数助手回答节点：用户消息上面已经排除，剩下的都是回答。
+  const answerCount = roots.length;
 
   // 网页端自己停住时，回答下面会挂一个「继续生成」。它在 = 没在生成，
   // 而且这是唯一可靠的“停住了”信号 —— streaming 要以它为准。
@@ -60,6 +81,33 @@ function pageProbe() {
   const lastTop = last ? last.getBoundingClientRect().top - 4 : -Infinity;
   const continueAvailable = [...document.querySelectorAll('[role="button"], button, .ds-button, [class*="ds-button--"]')]
     .some((el) => visible(el) && el.getBoundingClientRect().top >= lastTop && /继续生成|继续回答|continue generating/i.test(labelOf(el)));
+  // 回答结束后，最后一条助手消息下方会出现操作栏（复制 / 重新生成）。它是完成态信号：
+  // 没有这个信号时模型可能只是卡顿，不能 3 秒就截断。只在它出现在最后一条回答下面才算。
+  const completionBar = !stop && !!last && [...document.querySelectorAll(
+    '[role="button"], button, .ds-button, [class*="ds-button--"], [class*="ds-icon-button"]',
+  )].some((el) => {
+    if (!visible(el)) return false;
+    if (el.getBoundingClientRect().top < lastTop) return false;
+    return /复制|copy|重新生成|regenerate|retry|重试/i.test(labelOf(el)) ||
+      !!el.querySelector?.('svg path[d^="M3.65169"]');
+  });
+
+  // 最新一条助手消息：DeepSeek 自动停住时，思考区/正文里会留下「已停止」，下面还挂着
+  // 复制/重新生成操作栏。只看最新消息，历史回答里的「已停止」和旧按钮不算这一轮的。
+  const msgs = [...document.querySelectorAll('.ds-message')].filter(visible);
+  const asstMsgs = msgs.filter((el) => !isUserMarkdown(el));
+  const latestMsg = asstMsgs.at(-1) || null;
+  const stoppedInTurn = !stop && !!latestMsg && [...(latestMsg.querySelectorAll?.('span, div, p, button') || [])]
+    .some((el) => visible(el) && /^(已停止|回答已停止|Stopped|Generation stopped)$/i.test((el.textContent || '').trim()));
+  const latestHasActionBar = !stop && !!latestMsg && [...document.querySelectorAll(
+    '[role="button"], button, .ds-button, [class*="ds-button--"], [class*="ds-icon-button"]',
+  )].some((el) => {
+    if (!visible(el)) return false;
+    if (el.getBoundingClientRect().top < latestMsg.getBoundingClientRect().top) return false;
+    return /复制|copy|重新生成|regenerate|retry|重试/i.test(labelOf(el)) ||
+      !!el.querySelector?.('svg path[d^="M3.65169"]');
+  });
+  const latestThinkLen = latestMsg?.querySelector('.ds-think-content, [class*="think-content"]')?.textContent?.length || 0;
 
   let storageBlocked = false;
   try { window.localStorage.getItem('__web_agent'); } catch { storageBlocked = true; }
@@ -83,8 +131,13 @@ function pageProbe() {
     editorTag: editor ? editor.tagName : '',
     streaming: !!stop && !continueAvailable,
     messageCount: document.querySelectorAll('.ds-message').length,
+    answerCount,
     hasAnswer: !!last,
     continueAvailable,
+    completionBar,
+    stoppedInTurn,
+    latestHasActionBar,
+    latestThinkLen,
     answerLen: last ? last.textContent.length : 0,
     answerHead: last ? last.textContent.slice(0, 80) : '',
     answerBottom: last ? last.getBoundingClientRect().bottom : -1,
@@ -188,8 +241,16 @@ function pageSendButton() {
 // 把最后一条回答克隆出来，代码块还原成 ``` 围栏，再取 innerText。
 function pageExtract() {
   const visible = (el) => !!(el && el.getClientRects().length);
+  const isUserMarkdown = (el) => {
+    if (el.closest && el.closest('.ds-message.user, .ds-collapsible-text')) return true;
+    if (el.getAttribute && el.getAttribute('data-role') === 'user') return true;
+    for (let n = el; n; n = n.parentElement) {
+      if (/(^|\s)user(\s|$)/.test(String(n.className || ''))) return true;
+    }
+    return false;
+  };
   const mdNodes = [...document.querySelectorAll('.ds-markdown, [class*="markdown"]')]
-    .filter((el) => visible(el) && !el.closest('.ds-think-content, [class*="think-content"]'));
+    .filter((el) => visible(el) && !el.closest('.ds-think-content, [class*="think-content"]') && !isUserMarkdown(el));
   const roots = mdNodes.filter((el) => !mdNodes.some((other) => other !== el && other.contains(el)));
   const root = roots.sort(
     (a, b) => a.getBoundingClientRect().bottom - b.getBoundingClientRect().bottom,
@@ -279,9 +340,19 @@ function pageContinue() {
   };
   const label = (el) =>
     `${el.getAttribute('aria-label') || ''} ${el.innerText || el.textContent || ''}`.replace(/\s+/g, ' ').trim();
+  // 用户消息也带 .ds-markdown（mock 用 .ds-message.user，真实站点用 .ds-collapsible-text）；
+  // 不排掉的话，用户刚发完消息时最后一条“markdown”就是用户气泡，继续按钮的定位基准会偏。
+  const isUserMarkdown = (el) => {
+    if (el.closest && el.closest('.ds-message.user, .ds-collapsible-text')) return true;
+    if (el.getAttribute && el.getAttribute('data-role') === 'user') return true;
+    for (let n = el; n; n = n.parentElement || n.parent) {
+      if (/(^|\s)user(\s|$)/.test(String(n.className || ''))) return true;
+    }
+    return false;
+  };
   // 只要最后一条回答下面的那个按钮：历史消息里留着的「继续生成」不能点。
   const mdNodes = [...document.querySelectorAll('.ds-markdown, [class*="markdown"]')].filter(
-    (el) => visible(el) && !el.closest('.ds-think-content, [class*="think-content"]'),
+    (el) => visible(el) && !el.closest('.ds-think-content, [class*="think-content"]') && !isUserMarkdown(el),
   );
   const roots = mdNodes.filter((el) => !mdNodes.some((other) => other !== el && other.contains(el)));
   const last = roots.sort((a, b) => a.getBoundingClientRect().bottom - b.getBoundingClientRect().bottom).at(-1) || null;
@@ -323,7 +394,9 @@ export class ChatSite {
     this.name = name;
     this.emptyGraceMs = 0; // >0 时：新消息已经出现但一直没有正文，等这么久就报错，别干等到超时
     this.continueIdleMs = 10_000; // 回答安静这么久还没有“继续生成”，才算这一轮真的结束
+    this.stalledIdleMs = 10_000; // 看不到完成态操作栏时，至少容忍这么久的安静，别在模型卡顿时截断
     this.continueTries = 3; // 一轮最多替用户点几次「继续生成」，防止死循环
+    this.autoStopIdleMs = 2_500; // 新消息已出现且页面标了「已停止」/挂了操作栏，但一直没正文，静默这么久就不再干等
     this.cookieDomain = ''; // 登录态会话 Cookie 的域（子类填），用来把登录钉成持久 Cookie
     this.sessionPinned = false;
     this.pages = null;
@@ -394,8 +467,10 @@ export class ChatSite {
       const expires = Math.floor(Date.now() / 1000) + 30 * 24 * 3600;
       let pinned = 0;
       for (const c of cookies) {
-        const host = String(c.domain || '').replace(/^\./, '');
-        if (!host.endsWith(this.cookieDomain) || !c.session) continue;
+        const host = String(c.domain || '').replace(/^\./, '').toLowerCase();
+        const domain = this.cookieDomain.toLowerCase();
+        // 必须是同一个域或它的子域，不能是 evilgoogle.com 这种后缀撞车的域
+        if ((host !== domain && !host.endsWith(`.${domain}`)) || !c.session) continue;
         const params = {
           name: c.name,
           value: c.value,
@@ -513,28 +588,41 @@ export class ChatSite {
   }
 
   /** 消息是否真的发出去了：生成中 / 消息数增加 / 地址变了。 */
-  async waitAccepted(before, timeoutMs = 8_000) {
+  async waitAccepted(before, timeoutMs = 8_000, signal = null) {
     const deadline = Date.now() + timeoutMs;
     while (Date.now() < deadline) {
+      throwIfAborted(signal);
       const p = await this.probe();
       if (p.streaming) return true;
+      // 排队可能超过 1.5 秒：那会儿用户消息已经出现但还没开始生成，也算发出去了，别再点一次发送/停止键。
       if (p.messageCount > before.messageCount) return true;
+      if (p.answerCount > before.answerCount) return true;
       if (p.url !== before.url) return true;
-      await sleep(200);
+      await sleep(200, signal);
     }
     return false;
   }
 
   /** 发一条消息，并等新回答稳定下来。返回回答的 markdown。 */
-  async ask(text, { timeoutMs = this.timeoutMs } = {}) {
+  async ask(text, { timeoutMs = this.timeoutMs, signal = null } = {}) {
+    throwIfAborted(signal);
     const before = await this.ensureReady();
+    // 「空正文自动停止」「输出半截自动停止」都先试网页自带的继续按钮，没有就抛出
+    // 带 code 的 SiteError（半截的正文挂在 err.partial 上），由 agent 决定是否续写。
+    const autoStop = (message, partial = '') => {
+      const err = new SiteError(message, 'AUTO_STOPPED');
+      err.stopped = true;
+      if (partial) err.partial = partial;
+      return err;
+    };
     await this.fill(text);
     await this.pressEnter();
     // 回车一般立刻发出去；有的页面把回车当换行，别干等——1.5 秒还没动静就点发送按钮。
-    let accepted = await this.waitAccepted(before, 1_500);
+    let accepted = await this.waitAccepted(before, 1_500, signal);
     if (!accepted) {
+      throwIfAborted(signal);
       await this.clickSend();
-      accepted = await this.waitAccepted(before, 8_000);
+      accepted = await this.waitAccepted(before, 8_000, signal);
     }
     if (!accepted) {
       throw new SiteError('消息没有发出去（输入框里的字还在，或页面一直没变化）', 'SEND_FAILED');
@@ -548,30 +636,50 @@ export class ChatSite {
     let candidate = null;
     let sawStreaming = false;
     let emptySince = 0;
+    let stopSince = 0;
 
     while (Date.now() - started < timeoutMs) {
+      throwIfAborted(signal);
       // 开头密一点，抓第一段字；后面放慢，别一直打页面
-      await sleep(Date.now() - started < 4_000 ? 300 : 550);
+      await sleep(Date.now() - started < 4_000 ? 300 : 550, signal);
       const p = await this.probe();
       if (p.signedOut) throw new SiteError(`登录状态丢了，请重新登录 ${this.name}。`, 'NOT_LOGGED_IN');
+
+      // 本轮新消息、不在生成、最新助手消息显示「已停止」或已挂出复制/重新生成栏，
+      // 但一直没有正文（深度思考阶段自动停住）：等一小会儿还是这样就不再干等。
+      const stoppedIdle = p.messageCount > before.messageCount && !p.streaming &&
+        (p.stoppedInTurn || p.latestHasActionBar);
       if (!p.hasAnswer || p.answerLen === 0) {
         // 新回答已经出现却没有正文：多半是用户点了停止，或页面没渲染出来
-        if (this.emptyGraceMs && p.messageCount > before.messageCount && !p.streaming) {
+        if (this.emptyGraceMs && p.answerCount > before.answerCount && !p.streaming) {
           if (!emptySince) emptySince = Date.now();
           if (Date.now() - emptySince >= this.emptyGraceMs) {
-            throw new SiteError('回答是空的（可能被停止了，或页面没渲染出来）。', 'EXTRACT_EMPTY');
+            throw autoStop('回答是空的（可能被停止了，或页面没渲染出来）。');
+          }
+        } else if (stoppedIdle && this.autoStopIdleMs) {
+          if (!stopSince) stopSince = Date.now();
+          if (Date.now() - stopSince >= this.autoStopIdleMs) {
+            if (p.continueAvailable && continued < this.continueTries && (await this.clickContinue())) {
+              continued += 1;
+              stopSince = 0;
+              await sleep(600, signal);
+              continue;
+            }
+            throw autoStop('回答没有正文就自动停止了（可能在思考阶段被中断）。');
           }
         } else {
           emptySince = 0;
+          stopSince = 0;
         }
         continue;
       }
       emptySince = 0;
+      stopSince = 0;
 
       const sameAsBefore =
         p.answerLen === before.answerLen &&
         p.answerHead === before.answerHead &&
-        p.messageCount === before.messageCount;
+        p.answerCount === before.answerCount;
       if (sameAsBefore) continue;
 
       if (p.streaming) {
@@ -592,7 +700,7 @@ export class ChatSite {
         lastActivityAt = Date.now();
         sawStreaming = true;
         emptySince = 0;
-        await sleep(600);
+        await sleep(600, signal);
         continue;
       }
 
@@ -601,10 +709,28 @@ export class ChatSite {
       const quietMs = Date.now() - lastChangeAt;
       const idleMs = Date.now() - lastActivityAt;
       const quiet = !p.streaming && quietMs >= (sawStreaming ? 900 : 1_600);
-      // 安静满 10 秒、页面上也没有「继续生成」，才算这一轮真的结束；
-      // 不满 10 秒就继续盯着，免得网页端过一会儿才停住、我们却已经走了。
-      if (quiet && idleMs >= this.continueIdleMs) {
+      // 看到完成态操作栏（复制/重新生成）时才按较短的 continueIdleMs 确认；
+      // 看不到就退回更保守的等待（Gemini 的探测没有 completionBar，行为不变）。
+      const idleLimit = p.completionBar === false
+        ? Math.max(this.continueIdleMs, this.stalledIdleMs)
+        : this.continueIdleMs;
+      if (quiet && idleMs >= idleLimit) {
         candidate = p;
+        // 最新一条回答自己标了「已停止」（思考阶段或半截正文被截断）：
+        // 先试着点带「继续生成」的按钮（上面已点过，这里兜底），点不到就把半截文本带出去。
+        if (p.stoppedInTurn && p.continueAvailable && continued < this.continueTries && (await this.clickContinue())) {
+          continued += 1;
+          lastChangeAt = Date.now();
+          lastActivityAt = Date.now();
+          sawStreaming = true;
+          candidate = null;
+          await sleep(600, signal);
+          continue;
+        }
+        if (p.stoppedInTurn) {
+          const part = await this.cdp.evaluate(`(${this.pages.extract.toString()})()`);
+          throw autoStop('回答被自动停止了（输出不完整）。', part?.ok ? part.text || '' : '');
+        }
         break;
       }
     }
@@ -659,6 +785,9 @@ export class DeepSeekSite extends ChatSite {
   constructor(cdp, { url = DEEPSEEK_URL, timeoutMs = 300_000 } = {}) {
     super(cdp, { url, timeoutMs, name: 'DeepSeek' });
     this.cookieDomain = 'deepseek.com';
+    // DeepSeek 回答结束后底部有复制/重新生成操作栏：看到它时 3 秒安静就够确认；
+    // 看不到（模型卡顿/结构改了）时由 stalledIdleMs 兜底，不提前截断。
+    this.continueIdleMs = 3_000;
     this.pages = deepseekPages;
   }
 }

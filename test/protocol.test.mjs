@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { parseToolCalls, formatToolResults, formatToolError } from '../src/protocol.mjs';
+import { parseToolCalls, detectMalformedToolCall, formatToolResults, formatToolError } from '../src/protocol.mjs';
 
 const fence = '```';
 
@@ -109,4 +109,31 @@ test('围栏写工具名且首行重复工具名+参数时，参数照样解析'
 
 test('围栏写未知名字、正文也不是工具名，不执行', () => {
   assert.equal(parseToolCalls(`${fence}python\nprint(1)\n${fence}`).length, 0);
+});
+
+test('detectMalformedToolCall：识别 XML 伪调用与裸工具调用，不误报正常内容', () => {
+  assert.ok(detectMalformedToolCall('<toolcall> write {"path":"a.txt"}\n内容\n</toolcall>'));
+  assert.ok(detectMalformedToolCall('<tool_call>write</tool_call>'));
+  assert.ok(detectMalformedToolCall('<function_calls>write</function_calls>'));
+  assert.ok(detectMalformedToolCall('write {"path":"a.txt"}\n内容'));
+  assert.equal(detectMalformedToolCall('```tool\nwrite {"path":"a.txt"}\n内容\n```'), '');
+  assert.equal(detectMalformedToolCall('普通回答，没有调用工具。'), '');
+  assert.equal(detectMalformedToolCall('```js\nconst x = "<toolcall>";\n```'), '');
+  // 工具围栏里混入 XML 标签仍算跑偏
+  assert.ok(detectMalformedToolCall('```tool\n<toolcall> write\n```'));
+  // 四反引号包裹、正文里出现三反引号的 write 不误报
+  const quad = '````tool\nwrite {"path":"a.md"}\n```js\nx\n```\n````';
+  assert.equal(detectMalformedToolCall(quad), '');
+  assert.equal(parseToolCalls(quad)[0].body, '```js\nx\n```');
+});
+
+test('hasUnclosedToolFence 认得出截断在半截的 tool 围栏', async () => {
+  const { hasUnclosedToolFence } = await import('../src/protocol.mjs');
+  assert.equal(hasUnclosedToolFence('普通回答'), false);
+  assert.equal(hasUnclosedToolFence(`${fence}tool\nshell\necho hi\n${fence}`), false);
+  assert.equal(hasUnclosedToolFence(`${fence}tool\nshell\necho hi`), true);
+  assert.equal(hasUnclosedToolFence(`前半段\n${fence}\nshell\necho hi`), true);
+  assert.equal(hasUnclosedToolFence(`${fence}js\nconst a = 1;`), false);
+  assert.equal(hasUnclosedToolFence('`行内 `反引号` 不算'), false);
+  assert.equal(hasUnclosedToolFence(`~~~~tool\nwrite {"path":"a"}\nx`), true);
 });

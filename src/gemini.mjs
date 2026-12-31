@@ -19,8 +19,6 @@ function pageProbe() {
     q('rich-textarea [contenteditable="true"]') ||
     q('div[contenteditable="true"]');
 
-  const editorValue = editor ? editor.innerText : '';
-
   const stop = [
     'button[aria-label*="停止"]',
     'button[aria-label*="Stop"]',
@@ -64,6 +62,7 @@ function pageProbe() {
     editorTag: editor ? editor.tagName : '',
     streaming: !!stop,
     messageCount: responses.length,
+    answerCount: responses.length,
     hasAnswer: !!last,
     answerLen: answer ? answer.textContent.length : 0,
     answerHead: answer ? answer.textContent.slice(0, 80) : '',
@@ -291,6 +290,8 @@ export class GeminiSite extends ChatSite {
   constructor(cdp, { url = GEMINI_URL, timeoutMs = 300_000 } = {}) {
     super(cdp, { url, timeoutMs, name: 'Gemini' });
     this.cookieDomain = 'google.com';
+    // Gemini 的页面探测没有“继续生成”信号，靠静默判定即可，不空等
+    this.continueIdleMs = 0;
     // Gemini 有时先占位、十几秒后才出字，空回答的容忍时间要长一点。
     this.emptyGraceMs = 25_000;
     this.pages = geminiPages;

@@ -15,5 +15,13 @@ build/.stage/
 src/ui-asset.mjs
 build/icon/
 
+# 界面宿主与构建产物：exe、WebView2 DLL 和编译输出都从仓库拿掉
+build/ui-host/
+build/webview2/
+ui/dist/
+
+# 另一个包管理器的锁文件，和 package-lock.json 重复
+pnpm-lock.yaml
+
 # repomix 的一次性打包输出
 打包输出/
