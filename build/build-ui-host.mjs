@@ -34,6 +34,9 @@ args.push(csFile);
 
 const r = spawnSync(csc, args, { cwd: root, stdio: 'inherit' });
 if (r.status !== 0) throw new Error(`csc 退出码 ${r.status}`);
+// 低完整性目录里编出的宿主会继承 Low 标签，启动后写不了 LocalAppData，显式标成 Medium。
+const r2 = spawnSync(path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'icacls.exe'), [outFile, '/setintegritylevel', 'M'], { cwd: root, stdio: 'inherit' });
+if (r2.status !== 0) throw new Error(`icacls 退出码 ${r2.status}`);
 
 // WebView2 的托管/本机 DLL 必须和宿主 exe 放在同一目录
 for (const name of fs.readdirSync(webviewDir)) {

@@ -25,3 +25,4 @@ pnpm-lock.yaml
 
 # repomix 的一次性打包输出
 打包输出/
+一键打包.bat

@@ -118,6 +118,8 @@ const args = [
 if (fs.existsSync(iconFile)) args.push(`/win32icon:${iconFile}`);
 args.push(path.join(buildDir, 'launcher.cs'));
 run(csc, args);
+// 工作区若是低完整性（沙箱）目录，csc 产物会继承 Low 标签，启动后的进程写不了 LocalAppData 缓存。
+run(path.join(process.env.WINDIR || 'C:\\Windows', 'System32', 'icacls.exe'), [outFile, '/setintegritylevel', 'M']);
 
 // 4. 收拾中间产物
 fs.rmSync(stageDir, { recursive: true, force: true });
